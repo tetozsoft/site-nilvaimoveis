@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { toast } from "sonner";
 import { Bed, Bath, Car, Maximize, MapPin, ChevronLeft, ChevronRight, Phone, Mail, Share2, Check, Home, Building, Layers, Calendar, DollarSign, Handshake, Sofa, ArrowLeftRight, User, BadgeCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import Header from "@/components/Header";
@@ -10,6 +11,8 @@ import Footer from "@/components/Footer";
 import { usePropertyDetail } from "@/hooks/use-cdn";
 import { useSiteConfigContext } from "@/contexts/SiteConfigContext";
 import { formatCurrency, transactionTypeLabel, whatsappUrl } from "@/lib/utils";
+import { swipeStep, wrapIndex } from "@/lib/gallery";
+import { buildShareUrl, copyText } from "@/lib/share";
 
 const InfoItem = ({ icon: Icon, label, value }: { icon: React.ComponentType<{ className?: string }>; label: string; value: string }) => (
   <div className="flex items-center gap-3 p-3 bg-secondary rounded-lg">
@@ -64,6 +67,44 @@ export function PropertyDetailsClient({ slug: propSlug }: { slug: string }) {
   const [currentImage, setCurrentImage] = useState(0);
   const [formData, setFormData] = useState({ name: "", message: "" });
   const [shared, setShared] = useState(false);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const thumbsRef = useRef<HTMLDivElement>(null);
+  const sharedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const photos = useMemo(() => {
+    if (!property) return [];
+    const list = property.photos?.length ? property.photos : [property.photo_urls];
+    return list.filter(Boolean);
+  }, [property]);
+  const activeIndex = photos.length > 0 ? Math.min(currentImage, photos.length - 1) : 0;
+
+  // Keep the active thumbnail visible. This scrolls only the strip, never the page.
+  useEffect(() => {
+    const strip = thumbsRef.current;
+    const thumb = strip?.children[activeIndex] as HTMLElement | undefined;
+    if (!strip || !thumb) return;
+    strip.scrollTo({
+      left: thumb.offsetLeft - (strip.clientWidth - thumb.offsetWidth) / 2,
+      top: thumb.offsetTop - (strip.clientHeight - thumb.offsetHeight) / 2,
+      behavior: "smooth",
+    });
+  }, [activeIndex]);
+
+  // Preload the neighbour photos so a swipe shows the next image at once.
+  useEffect(() => {
+    if (photos.length < 2) return;
+    for (const offset of [1, -1]) {
+      const src = photos[wrapIndex(activeIndex + offset, photos.length)]?.full;
+      if (src) {
+        const img = new Image();
+        img.src = src;
+      }
+    }
+  }, [activeIndex, photos]);
+
+  useEffect(() => () => {
+    if (sharedTimerRef.current) clearTimeout(sharedTimerRef.current);
+  }, []);
 
   const whatsappNumber = siteConfig.contact.celular.replace(/\D/g, "");
 
@@ -99,9 +140,28 @@ export function PropertyDetailsClient({ slug: propSlug }: { slug: string }) {
     );
   }
 
-  const photos = property.photos.length > 0 ? property.photos : [property.photo_urls];
-  const nextImage = () => setCurrentImage((prev) => (prev + 1) % photos.length);
-  const prevImage = () => setCurrentImage((prev) => (prev - 1 + photos.length) % photos.length);
+  const hasManyPhotos = photos.length > 1;
+  const goToImage = (index: number) => setCurrentImage(wrapIndex(index, photos.length));
+  // Functional update: quick repeated taps each advance one photo.
+  const stepImage = (step: number) =>
+    setCurrentImage((prev) => wrapIndex(Math.min(prev, photos.length - 1) + step, photos.length));
+  const nextImage = () => stepImage(1);
+  const prevImage = () => stepImage(-1);
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    // Ignore pinch zoom (two fingers); track a single finger only.
+    const touch = e.touches.length === 1 ? e.touches[0] : null;
+    touchStartRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    const touch = e.changedTouches[0];
+    if (!start || !touch || !hasManyPhotos) return;
+    const step = swipeStep(touch.clientX - start.x, touch.clientY - start.y);
+    if (step !== 0) stepImage(step);
+  };
 
   const locationStr = [property.endereco.bairro, property.endereco.cidade].filter(Boolean).join(", ");
   const propertyCodeLabel = property.codigo ? `Código: ${property.codigo}` : "";
@@ -119,25 +179,32 @@ export function PropertyDetailsClient({ slug: propSlug }: { slug: string }) {
   ].filter(Boolean).join(" ");
 
   const handleShare = async () => {
-    const url = window.location.href;
-    const title = property.titulo;
-    const text = [title, locationStr, propertyCodeLabel]
-      .filter(Boolean).join(" | ");
+    const url = buildShareUrl(window.location);
 
-    try {
-      await navigator.clipboard.writeText(url);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = url;
-      ta.style.cssText = "position:fixed;opacity:0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
+    if (await copyText(url)) {
+      setShared(true);
+      if (sharedTimerRef.current) clearTimeout(sharedTimerRef.current);
+      sharedTimerRef.current = setTimeout(() => setShared(false), 2500);
+      toast.success("Link copiado!", {
+        description: "Cole no WhatsApp ou onde quiser para compartilhar o imóvel.",
+      });
+      return;
     }
-    setShared(true);
-    setTimeout(() => setShared(false), 2500);
+
+    // Clipboard blocked: open the native share sheet, or show the link to copy by hand.
+    if (typeof navigator.share === "function") {
+      try {
+        await navigator.share({ title: property.titulo, url });
+      } catch {
+        // The visitor closed the share sheet.
+      }
+      return;
+    }
+    window.prompt("Copie o link do imóvel:", url);
   };
+
+  const shareLabel = shared ? "Link copiado!" : "Compartilhar";
+  const ShareIcon = shared ? Check : Share2;
 
   return (
     <div className="property-detail detail-shell min-h-screen">
@@ -159,59 +226,74 @@ export function PropertyDetailsClient({ slug: propSlug }: { slug: string }) {
         <section className="container-custom detail-gallery-wrap">
           <div className="detail-gallery-grid">
             {/* Main Image */}
-            <div className="property-gallery detail-gallery-main relative aspect-[16/10] overflow-hidden group">
+            <div
+              className="property-gallery detail-gallery-main relative aspect-[16/10] overflow-hidden group"
+              onTouchStart={handleTouchStart}
+              onTouchEnd={handleTouchEnd}
+            >
               <img
-                src={photos[currentImage]?.full}
-                alt={`${property.titulo} - Foto ${currentImage + 1}`}
+                src={photos[activeIndex]?.full}
+                alt={`${property.titulo} - Foto ${activeIndex + 1}`}
                 className="w-full h-full object-cover transition-transform duration-700"
+                draggable={false}
               />
-              <button
-                onClick={prevImage}
-                className="absolute left-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-background/80 backdrop-blur-sm flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-background"
-                aria-label="Foto anterior"
-              >
-                <ChevronLeft className="w-5 h-5 text-foreground" />
-              </button>
-              <button
-                onClick={nextImage}
-                className="absolute right-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-background/80 backdrop-blur-sm flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-background"
-                aria-label="Próxima foto"
-              >
-                <ChevronRight className="w-5 h-5 text-foreground" />
-              </button>
+              {hasManyPhotos && (
+                <>
+                  <button
+                    type="button"
+                    onClick={prevImage}
+                    className="detail-gallery-nav detail-gallery-nav--prev"
+                    aria-label="Foto anterior"
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={nextImage}
+                    className="detail-gallery-nav detail-gallery-nav--next"
+                    aria-label="Próxima foto"
+                  >
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                  <span className="detail-gallery-counter" aria-live="polite">
+                    {activeIndex + 1} / {photos.length}
+                  </span>
+                </>
+              )}
               {property.tags.length > 0 && (
-                <span className="absolute top-4 left-4 px-4 py-1.5 bg-accent text-accent-foreground text-sm font-semibold rounded-full">
+                <span className="absolute top-4 left-4 max-w-[calc(100%-12rem)] truncate px-4 py-1.5 bg-accent text-accent-foreground text-sm font-semibold rounded-full">
                   {property.tags[0]}
                 </span>
               )}
-              <div className="absolute bottom-4 right-4">
-                <div className="relative">
-                  {shared && (
-                    <span className="absolute bottom-full mb-2 right-0 whitespace-nowrap bg-foreground text-background text-xs font-medium px-3 py-1.5 rounded-lg shadow-lg">
-                      Link copiado!
-                    </span>
-                  )}
-                  <button
-                    onClick={handleShare}
-                    className="w-10 h-10 rounded-full bg-background/80 backdrop-blur-sm flex items-center justify-center hover:bg-background transition-colors"
-                  >
-                    {shared ? <Check className="w-5 h-5 text-green-500" /> : <Share2 className="w-5 h-5 text-foreground" />}
-                  </button>
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={handleShare}
+                className={`detail-share-button detail-share-button--overlay${shared ? " detail-share-button--copied" : ""}`}
+                title="Copiar o link do imóvel"
+              >
+                <ShareIcon aria-hidden="true" />
+                <span>{shareLabel}</span>
+              </button>
             </div>
 
-            {/* Thumbnails */}
-            <div className="detail-gallery-thumbs">
-              {photos.slice(0, 4).map((photo, index) => (
+            {/* Thumbnails — every photo; horizontal strip on mobile, scrollable column on desktop */}
+            <div ref={thumbsRef} className="detail-gallery-thumbs" role="group" aria-label={`Fotos do imóvel (${photos.length})`}>
+              {photos.map((photo, index) => (
                 <button
-                  key={index}
-                  onClick={() => setCurrentImage(index)}
-                  className={`relative aspect-[16/10] lg:aspect-[16/9] rounded-xl overflow-hidden transition-all ${
-                    currentImage === index ? "border-2 border-accent" : "opacity-70 hover:opacity-100"
-                  }`}
+                  key={`${photo.full}-${index}`}
+                  type="button"
+                  onClick={() => goToImage(index)}
+                  className={`detail-gallery-thumb${index === activeIndex ? " detail-gallery-thumb--active" : ""}`}
+                  aria-label={`Ver foto ${index + 1} de ${photos.length}`}
+                  aria-current={index === activeIndex ? "true" : undefined}
                 >
-                  <img src={photo.medium} alt={photo.titulo || `Miniatura ${index + 1}`} className="w-full h-full object-cover" />
+                  <img
+                    src={photo.thumb || photo.medium}
+                    alt={photo.titulo || `Miniatura ${index + 1}`}
+                    loading="lazy"
+                    decoding="async"
+                    draggable={false}
+                  />
                 </button>
               ))}
             </div>
@@ -494,6 +576,14 @@ export function PropertyDetailsClient({ slug: propSlug }: { slug: string }) {
                   <BadgeCheck className="w-5 h-5" />
                   Financie este imóvel pela CAIXA
                 </a>
+                <button
+                  type="button"
+                  onClick={handleShare}
+                  className={`detail-share-button detail-share-button--panel${shared ? " detail-share-button--copied" : ""}`}
+                >
+                  <ShareIcon aria-hidden="true" />
+                  <span>{shared ? "Link copiado!" : "Compartilhar este imóvel"}</span>
+                </button>
                 <p className="detail-price-panel__notice">
                   Os preços, disponibilidades e condições poderão ser alterados sem prévia comunicação.
                 </p>
